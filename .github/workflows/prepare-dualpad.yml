@@ -1,4 +1,4 @@
-name: Prepare DualPad Manager source
+name: Build DualPad Manager beta
 on:
   push:
     branches: [ dualpad-profiles-v0.1 ]
@@ -6,23 +6,31 @@ on:
 permissions:
   contents: read
 jobs:
-  inspect-source:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Restore original Gamepad Bridge source
+      - name: Restore original source
         run: |
           test -s source/GamepadBridge-clean-source.tar.xz
           mkdir -p /tmp/dualpad-source
           tar -xJf source/GamepadBridge-clean-source.tar.xz -C /tmp/dualpad-source
           test -d /tmp/dualpad-source/GamepadBridge/app/src/main
           cp -a /tmp/dualpad-source/GamepadBridge ./DualPadManager
-          find DualPadManager/app/src/main -type f | sort > /tmp/source-files.txt
-          echo "Restored source files: $(wc -l < /tmp/source-files.txt)"
-      - name: Upload source for profile integration
-        uses: actions/upload-artifact@v4
+      - name: Apply DualPad app routing patch
+        run: python3 patches/apply_dualpad.py
+      - uses: actions/setup-java@v4
         with:
-          name: DualPadManager-source-v0.1
-          path: DualPadManager/
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build debug APK
+        run: gradle -p DualPadManager :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualPadManager-beta1
+          path: DualPadManager/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
