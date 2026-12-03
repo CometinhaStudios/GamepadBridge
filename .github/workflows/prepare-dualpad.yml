@@ -1,0 +1,28 @@
+name: Prepare DualPad Manager source
+on:
+  push:
+    branches: [ dualpad-profiles-v0.1 ]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore original Gamepad Bridge source
+        run: |
+          test -s source/GamepadBridge-clean-source.tar.xz
+          mkdir -p /tmp/dualpad-source
+          tar -xJf source/GamepadBridge-clean-source.tar.xz -C /tmp/dualpad-source
+          test -d /tmp/dualpad-source/GamepadBridge/app/src/main
+          cp -a /tmp/dualpad-source/GamepadBridge ./DualPadManager
+          find DualPadManager/app/src/main -type f | sort > /tmp/source-files.txt
+          echo "Restored source files: $(wc -l < /tmp/source-files.txt)"
+      - name: Upload source for profile integration
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualPadManager-source-v0.1
+          path: DualPadManager/
+          if-no-files-found: error
+          retention-days: 7
