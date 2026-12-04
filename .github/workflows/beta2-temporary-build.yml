@@ -1,8 +1,13 @@
 name: Build DualPad Manager Beta 2
 
 on:
-  push:
-    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: Branch containing the DualPad beta2 source patch
+        required: true
+        default: dualpad-profiles-v0.1
+        type: string
 
 permissions:
   contents: read
@@ -15,7 +20,7 @@ jobs:
       - name: Checkout DualPad development branch
         uses: actions/checkout@v4
         with:
-          ref: dualpad-profiles-v0.1
+          ref: ${{ inputs.source_branch }}
 
       - name: Restore original Android source
         run: |
