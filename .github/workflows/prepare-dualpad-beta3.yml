@@ -1,0 +1,71 @@
+name: Build DualPad Manager Beta 3 — Exclusive Gamepad Capture
+
+on:
+  push:
+    branches: [ dualpad-beta3-exclusive ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  beta3:
+    name: Compile and verify DualPad Manager beta3
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore base Android source
+        run: |
+          test -s source/GamepadBridge-clean-source.tar.xz
+          mkdir -p /tmp/dualpad-source DualPadManager
+          tar -xJf source/GamepadBridge-clean-source.tar.xz -C /tmp/dualpad-source
+          test -d /tmp/dualpad-source/GamepadBridge/app/src/main
+          cp -a /tmp/dualpad-source/GamepadBridge/. DualPadManager/
+      - name: Apply Beta 2 foundation
+        run: |
+          base64 --decode patches/beta2/DualPadManager-beta2-patch.tar.gz.b64 > /tmp/beta2.tar.gz
+          tar -xzf /tmp/beta2.tar.gz -C DualPadManager
+          grep -q 'versionName = "beta2"' DualPadManager/app/build.gradle.kts
+      - name: Apply Beta 3 exclusive capture
+        run: |
+          base64 --decode patches/beta3/DualPadManager-beta3-exclusive-patch.tar.gz.b64 > /tmp/beta3.tar.gz
+          tar -tzf /tmp/beta3.tar.gz
+          tar -xzf /tmp/beta3.tar.gz -C DualPadManager
+          grep -q 'EVIOCGRAB' DualPadManager/app/src/main/cpp/exclusive_capture.cpp
+          grep -q 'startExclusiveCapture' DualPadManager/app/src/main/java/com/gamepadbridge/app/inject/GamepadInjectorUserService.kt
+          grep -q 'allGamepadNodes' DualPadManager/app/src/main/java/com/gamepadbridge/app/service/GamepadBridgeService.kt
+          grep -q 'versionName = "beta3"' DualPadManager/app/build.gradle.kts
+          grep -q 'versionCode = 20' DualPadManager/app/build.gradle.kts
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
+            cmake;3.22.1
+            ndk;27.2.12479018
+          accept-android-sdk-licenses: true
+      - name: Build Beta 3 APK
+        run: gradle -p DualPadManager :app:assembleDebug --stacktrace
+      - name: Verify APK and native capture library
+        run: |
+          APK=DualPadManager/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          "$AAPT" dump badging "$APK" | tee /tmp/beta3-badging.txt
+          grep -q "package: name='com.gamepadbridge.app' versionCode='20' versionName='beta3'" /tmp/beta3-badging.txt
+          unzip -l "$APK" | grep 'lib/arm64-v8a/libdualpad_capture.so'
+          sha256sum "$APK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualPadManager-beta3
+          path: DualPadManager/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
