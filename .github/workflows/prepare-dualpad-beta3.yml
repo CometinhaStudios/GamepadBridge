@@ -45,8 +45,13 @@ jobs:
           gradle-version: '8.7'
       - uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools,platforms;android-34,build-tools;34.0.0,cmake;3.22.1,ndk;27.2.12479018"
+          packages: platform-tools
           accept-android-sdk-licenses: true
+      - name: Install Android platform, build tools, NDK and CMake
+        run: |
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;27.2.12479018"
       - name: Build Beta 3 APK
         run: gradle -p DualPadManager :app:assembleDebug --stacktrace
       - name: Verify APK and native capture library
