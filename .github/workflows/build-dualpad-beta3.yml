@@ -1,0 +1,301 @@
+name: Build DualPad Manager Beta 3
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  beta3:
+    name: Compile DualPad Manager beta3 with exclusive capture
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Beta 2 base source
+        uses: actions/checkout@v4
+        with:
+          ref: dualpad-profiles-v0.1
+      - name: Restore original Android source and apply Beta 2
+        run: |
+          test -s source/GamepadBridge-clean-source.tar.xz
+          mkdir -p /tmp/dualpad-source DualPadManager
+          tar -xJf source/GamepadBridge-clean-source.tar.xz -C /tmp/dualpad-source
+          cp -a /tmp/dualpad-source/GamepadBridge/. DualPadManager/
+          base64 --decode patches/beta2/DualPadManager-beta2-patch.tar.gz.b64 > /tmp/dualpad-beta2-patch.tar.gz
+          tar -xzf /tmp/dualpad-beta2-patch.tar.gz -C DualPadManager
+      - name: Apply Beta 3 exclusive gamepad capture
+        run: |
+          cd DualPadManager
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/src/main/java/com/gamepadbridge/app/input/DeviceNodeReader.kt")
+          s = p.read_text()
+          assert "private val activeProcesses = ConcurrentHashMap<String, Process>()" in s
+          s = s.replace("import rikka.shizuku.Shizuku\n", "import android.content.Context\nimport rikka.shizuku.Shizuku\n")
+          s = s.replace(
+              "private val activeProcesses = ConcurrentHashMap<String, Process>()",
+              "private val activeProcesses = ConcurrentHashMap<String, Process>()\n    @Volatile private var exclusiveProcess: Process? = null"
+          )
+          anchor = "    fun stop(node: String) {\n"
+          assert anchor in s
+          exclusive = r'''    /**
+     * EVIOCGRAB captures every gamepad node. Only selected-node events are forwarded;
+     * other grabbed controllers are discarded until the foreground app changes.
+     */
+    fun streamExclusive(
+        context: Context,
+        allNodes: List<String>,
+        selectedNodes: List<String>,
+        onLine: (RawLine) -> Unit,
+        shouldStop: () -> Boolean
+    ): Boolean {
+        val all = allNodes.distinct().filter { it.matches(Regex("/dev/input/event\\d+")) }
+        val selected = selectedNodes.distinct().filter { it in all }
+        if (all.isEmpty() || selected.isEmpty()) return false
+        if (!installCaptureHelper(context)) return false
+        val command = arrayOf("/data/local/tmp/dualpad-inputcapture", "--all") + all + arrayOf("--selected") + selected
+        val process = runShizukuCommand(command) ?: return false
+        exclusiveProcess = process
+        val reader = BufferedReader(InputStreamReader(process.inputStream))
+        return try {
+            if (process.waitFor(250, TimeUnit.MILLISECONDS)) return false
+            while (!shouldStop() && process.isAlive) {
+                while (reader.ready()) {
+                    val line = reader.readLine() ?: break
+                    parseLine(line)?.let(onLine)
+                }
+                Thread.sleep(5)
+            }
+            true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            true
+        } finally {
+            exclusiveProcess = null
+            runCatching { reader.close() }
+            runCatching { process.destroy() }
+            runCatching { process.waitFor(500, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    private fun installCaptureHelper(context: Context): Boolean {
+        val destination = "/data/local/tmp/dualpad-inputcapture"
+        val existing = runShell(arrayOf("sh", "-c", "test -x $destination && echo ready"))
+        if (existing?.contains("ready") == true) return true
+        val process = runShizukuCommand(arrayOf("sh", "-c", "cat > $destination && chmod 700 $destination")) ?: return false
+        return try {
+            context.assets.open("inputcapture").use { input ->
+                process.outputStream.use { output -> input.copyTo(output) }
+            }
+            process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0
+        } catch (_: Exception) {
+            runCatching { process.destroy() }
+            false
+        }
+    }
+
+    fun stopExclusive() {
+        exclusiveProcess?.let { runCatching { it.destroy() } }
+        exclusiveProcess = null
+    }
+
+'''
+          s = s.replace(anchor, exclusive + anchor)
+          p.write_text(s)
+
+          p = Path("app/src/main/java/com/gamepadbridge/app/service/GamepadBridgeService.kt")
+          s = p.read_text()
+          assert "private val routeLock = Any()" in s
+          s = s.replace("private val routeLock = Any()", "private val routeLock = Any()\n    @Volatile private var allGamepadNodes: List<String> = emptyList()")
+          s = s.replace("        runtimes.forEach { DeviceNodeReader.stop(it.deviceNodes) }", "        DeviceNodeReader.stopExclusive()\n        runtimes.forEach { DeviceNodeReader.stop(it.deviceNodes) }")
+          marker = "        profiles.forEach { profile ->"
+          assert marker in s
+          s = s.replace(marker, """        allGamepadNodes = DeviceNodeReader.listDevices()
+            .filter { it.supportsGamepad }
+            .flatMap { it.nodes }
+            .distinct()
+
+        profiles.forEach { profile ->""", 1)
+          start = s.index("        running = true\n")
+          end = s.index("\n    private fun createRuntime(", start)
+          new_loop = """        allGamepadNodes = (allGamepadNodes + runtimes.flatMap { it.deviceNodes }).distinct()
+        running = true
+        thread(name = "dualpad-exclusive-capture") {
+            while (running) {
+                val activeRuntime = runtimes.firstOrNull { runtime ->
+                    isAllowedForForeground(runtime.targetPackage)
+                }
+                if (activeRuntime == null) {
+                    try { Thread.sleep(120) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    continue
+                }
+                val captured = DeviceNodeReader.streamExclusive(
+                    context = this,
+                    allNodes = allGamepadNodes,
+                    selectedNodes = activeRuntime.deviceNodes,
+                    onLine = { line ->
+                        if (isAllowedForForeground(activeRuntime.targetPackage)) {
+                            handleLine(activeRuntime, line)
+                        }
+                    },
+                    shouldStop = {
+                        !running || foregroundPackage() != activeRuntime.targetPackage
+                    }
+                )
+                synchronized(routeLock) { releaseRuntime(activeRuntime) }
+                if (!captured && running) {
+                    try { Thread.sleep(600) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            }
+            DeviceNodeReader.stopExclusive()
+        }
+    }
+"""
+          s = s[:start] + new_loop + s[end:]
+          p.write_text(s)
+
+          p = Path("app/build.gradle.kts")
+          s = p.read_text().replace("versionCode = 19", "versionCode = 20").replace('versionName = "beta2"', 'versionName = "beta3"')
+          assert 'versionName = "beta3"' in s and "versionCode = 20" in s
+          p.write_text(s)
+
+          c = r'''#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#define MAX_NODES 128
+struct node { int fd; bool selected; };
+static const char *key_name(unsigned int c) {
+ switch(c) {
+ case BTN_SOUTH:return "BTN_SOUTH"; case BTN_EAST:return "BTN_EAST";
+ case BTN_NORTH:return "BTN_NORTH"; case BTN_WEST:return "BTN_WEST";
+ case BTN_TL:return "BTN_TL"; case BTN_TR:return "BTN_TR";
+ case BTN_TL2:return "BTN_TL2"; case BTN_TR2:return "BTN_TR2";
+ case BTN_SELECT:return "BTN_SELECT"; case BTN_START:return "BTN_START";
+ case BTN_MODE:return "BTN_MODE"; case BTN_THUMBL:return "BTN_THUMBL";
+ case BTN_THUMBR:return "BTN_THUMBR";
+ case BTN_DPAD_UP:return "BTN_DPAD_UP"; case BTN_DPAD_DOWN:return "BTN_DPAD_DOWN";
+ case BTN_DPAD_LEFT:return "BTN_DPAD_LEFT"; case BTN_DPAD_RIGHT:return "BTN_DPAD_RIGHT";
+ default:return NULL;
+ }
+}
+static const char *axis_name(unsigned int c) {
+ switch(c) {
+ case ABS_X:return "ABS_X"; case ABS_Y:return "ABS_Y"; case ABS_Z:return "ABS_Z";
+ case ABS_RX:return "ABS_RX"; case ABS_RY:return "ABS_RY"; case ABS_RZ:return "ABS_RZ";
+ case ABS_HAT0X:return "ABS_HAT0X"; case ABS_HAT0Y:return "ABS_HAT0Y";
+ case ABS_HAT1X:return "ABS_HAT1X"; case ABS_HAT1Y:return "ABS_HAT1Y";
+ case ABS_BRAKE:return "ABS_BRAKE"; case ABS_GAS:return "ABS_GAS";
+ case ABS_THROTTLE:return "ABS_THROTTLE"; case ABS_WHEEL:return "ABS_WHEEL";
+ case ABS_RUDDER:return "ABS_RUDDER"; default:return NULL;
+ }
+}
+static bool contains(char **a,int n,const char *s) {
+ for(int i=0;i<n;i++) if(!strcmp(a[i],s)) return true;
+ return false;
+}
+int main(int argc,char **argv) {
+ char *all[MAX_NODES],*sel[MAX_NODES]; int an=0,sn=0,mode=0;
+ for(int i=1;i<argc;i++) {
+  if(!strcmp(argv[i],"--all")){mode=1;continue;}
+  if(!strcmp(argv[i],"--selected")){mode=2;continue;}
+  if(mode==1&&an<MAX_NODES)all[an++]=argv[i];
+  else if(mode==2&&sn<MAX_NODES)sel[sn++]=argv[i];
+ }
+ if(!an||!sn)return 2;
+ struct node ns[MAX_NODES]; struct pollfd pf[MAX_NODES]; int count=0;
+ for(int i=0;i<an;i++) {
+  int fd=open(all[i],O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+  if(fd<0){fprintf(stderr,"open %s: %s\n",all[i],strerror(errno));goto fail;}
+  int grab=1;
+  if(ioctl(fd,EVIOCGRAB,grab)<0){fprintf(stderr,"grab %s: %s\n",all[i],strerror(errno));close(fd);goto fail;}
+  ns[count].fd=fd; ns[count].selected=contains(sel,sn,all[i]);
+  pf[count].fd=fd; pf[count].events=ns[count].selected?POLLIN:0; count++;
+ }
+ if(count!=an)goto fail;
+ while(1) {
+  int r=poll(pf,count,-1); if(r<0){if(errno==EINTR)continue;break;}
+  for(int i=0;i<count;i++) if(ns[i].selected&&(pf[i].revents&POLLIN)) {
+   struct input_event e;
+   while(read(ns[i].fd,&e,sizeof(e))==sizeof(e)) {
+    if(e.type==EV_KEY) {
+     const char *n=key_name(e.code); if(!n)continue;
+     printf("EV_KEY %s %s\n",n,e.value==0?"UP":(e.value==1?"DOWN":"REPEAT")); fflush(stdout);
+    } else if(e.type==EV_ABS) {
+     const char *n=axis_name(e.code); if(!n)continue;
+     printf("EV_ABS %s 0x%08x\n",n,(unsigned int)e.value); fflush(stdout);
+    }
+   }
+  }
+ }
+ for(int i=0;i<count;i++)close(ns[i].fd);
+ return 0;
+fail:
+ for(int i=0;i<count;i++)close(ns[i].fd);
+ return 3;
+}
+'''
+          cpp = Path("app/src/main/cpp/inputcapture.c")
+          cpp.parent.mkdir(parents=True, exist_ok=True)
+          cpp.write_text(c)
+          Path("app/src/main/assets").mkdir(parents=True, exist_ok=True)
+          PY
+          grep -q 'EVIOCGRAB' app/src/main/cpp/inputcapture.c
+          grep -q 'streamExclusive' app/src/main/java/com/gamepadbridge/app/input/DeviceNodeReader.kt
+          grep -q 'versionName = "beta3"' app/build.gradle.kts
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
+            ndk;27.2.12479018
+          accept-android-sdk-licenses: true
+      - name: Compile exclusive input helper for arm64
+        run: |
+          mkdir -p DualPadManager/app/src/main/assets
+          NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDK/aarch64-linux-android26-clang" -std=c11 -O2 -Wall -Wextra -fPIE -pie \
+            DualPadManager/app/src/main/cpp/inputcapture.c \
+            -o DualPadManager/app/src/main/assets/inputcapture
+          chmod 755 DualPadManager/app/src/main/assets/inputcapture
+          file DualPadManager/app/src/main/assets/inputcapture
+      - name: Build Beta 3 APK
+        run: gradle -p DualPadManager :app:assembleDebug --stacktrace
+      - name: Verify APK package and version
+        run: |
+          APK=DualPadManager/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          "$AAPT" dump badging "$APK" | tee /tmp/dualpad-beta3-badging.txt
+          grep -q "package: name='com.gamepadbridge.app' versionCode='20' versionName='beta3'" /tmp/dualpad-beta3-badging.txt
+          unzip -l "$APK" | grep -q 'assets/inputcapture'
+          sha256sum "$APK"
+      - name: Upload DualPad Manager Beta 3 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualPadManager-beta3
+          path: DualPadManager/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
