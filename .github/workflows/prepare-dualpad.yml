@@ -1,4 +1,4 @@
-name: Build DualPad Manager beta
+name: Build DualPad Manager Beta 2
 
 on:
   push:
@@ -9,26 +9,75 @@ permissions:
   contents: read
 
 jobs:
-  inspect-beta2:
+  beta2:
+    name: Compile DualPad Manager beta2
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Restore source and inspect the beta2 patch bundle
+      - name: Checkout DualPad development branch
+        uses: actions/checkout@v4
+
+      - name: Restore original Android source
         run: |
           test -s source/GamepadBridge-clean-source.tar.xz
-          mkdir -p /tmp/dualpad-source /tmp/beta2-patch
+          mkdir -p /tmp/dualpad-source DualPadManager
           tar -xJf source/GamepadBridge-clean-source.tar.xz -C /tmp/dualpad-source
-          cp -a /tmp/dualpad-source/GamepadBridge ./DualPadManager
-          test -s patches/beta2/patch.tar.gz.b64
-          base64 --decode patches/beta2/patch.tar.gz.b64 > /tmp/beta2-patch/patch.tar.gz
-          tar -tzvf /tmp/beta2-patch/patch.tar.gz | tee /tmp/beta2-patch/file-list.txt
-          tar -xzf /tmp/beta2-patch/patch.tar.gz -C /tmp/beta2-patch
-          find /tmp/beta2-patch -maxdepth 6 -type f -printf '%P %s bytes\n' | sort
-          cd /tmp/beta2-patch
-          zip -qr /tmp/DualPad-beta2-patch-inspection.zip .
-      - uses: actions/upload-artifact@v4
+          test -d /tmp/dualpad-source/GamepadBridge/app/src/main
+          cp -a /tmp/dualpad-source/GamepadBridge/. DualPadManager/
+
+      - name: Apply DualPad beta2 source patch
+        run: |
+          test -s patches/beta2/DualPadManager-beta2-patch.tar.gz.b64
+          base64 --decode patches/beta2/DualPadManager-beta2-patch.tar.gz.b64 > /tmp/dualpad-beta2-patch.tar.gz
+          tar -tzf /tmp/dualpad-beta2-patch.tar.gz
+          tar -xzf /tmp/dualpad-beta2-patch.tar.gz -C DualPadManager
+          grep -q 'DualPad Manager' DualPadManager/app/src/main/AndroidManifest.xml
+          grep -q 'QUERY_ALL_PACKAGES' DualPadManager/app/src/main/AndroidManifest.xml
+          grep -q 'targetPackage' DualPadManager/app/src/main/java/com/gamepadbridge/app/data/ProfileStore.kt
+          grep -q 'DefaultGamepadMapping' DualPadManager/app/src/main/java/com/gamepadbridge/app/service/GamepadBridgeService.kt
+          grep -q 'Selecionar aplicativo' DualPadManager/app/src/main/java/com/gamepadbridge/app/MainActivity.kt
+          grep -q 'versionName = "beta2"' DualPadManager/app/build.gradle.kts
+          grep -q 'versionCode = 19' DualPadManager/app/build.gradle.kts
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
-          name: DualPad-beta2-patch-inspection
-          path: /tmp/DualPad-beta2-patch-inspection.zip
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
+          accept-android-sdk-licenses: true
+
+      - name: Build Beta 2 APK
+        run: gradle -p DualPadManager :app:assembleDebug --stacktrace
+
+      - name: Verify APK package and version
+        run: |
+          APK=DualPadManager/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          test -n "$AAPT"
+          "$AAPT" dump badging "$APK" | tee /tmp/dualpad-beta2-badging.txt
+          grep -q "package: name='com.gamepadbridge.app' versionCode='19' versionName='beta2'" /tmp/dualpad-beta2-badging.txt
+          "$AAPT" dump permissions "$APK" | tee /tmp/dualpad-beta2-permissions.txt
+          grep -q 'android.permission.QUERY_ALL_PACKAGES' /tmp/dualpad-beta2-permissions.txt
+          grep -q 'android.permission.PACKAGE_USAGE_STATS' /tmp/dualpad-beta2-permissions.txt
+          sha256sum "$APK"
+
+      - name: Upload DualPad Manager Beta 2 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualPadManager-beta2
+          path: DualPadManager/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
