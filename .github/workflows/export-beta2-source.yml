@@ -1,0 +1,29 @@
+name: Export DualPad Beta 2 source for Beta 3
+on:
+  push:
+    branches: [ main ]
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout development branch
+        uses: actions/checkout@v4
+        with:
+          ref: dualpad-profiles-v0.1
+      - name: Restore and patch source
+        run: |
+          mkdir -p /tmp/source DualPadManager
+          tar -xJf source/GamepadBridge-clean-source.tar.xz -C /tmp/source
+          cp -a /tmp/source/GamepadBridge/. DualPadManager/
+          base64 --decode patches/beta2/DualPadManager-beta2-patch.tar.gz.b64 > /tmp/beta2.tar.gz
+          tar -xzf /tmp/beta2.tar.gz -C DualPadManager
+          find DualPadManager/app/src/main -type f
+      - name: Upload complete source
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualPadManager-beta2-source
+          path: DualPadManager/
+          if-no-files-found: error
+          retention-days: 7
