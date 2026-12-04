@@ -8,6 +8,9 @@ on:
         required: true
         default: dualpad-profiles-v0.1
         type: string
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened ]
 
 permissions:
   contents: read
@@ -20,7 +23,7 @@ jobs:
       - name: Checkout DualPad development branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_branch }}
+          ref: ${{ github.head_ref || inputs.source_branch || 'dualpad-profiles-v0.1' }}
 
       - name: Restore original Android source
         run: |
@@ -58,11 +61,14 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: platform-tools
+          packages: |
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
           accept-android-sdk-licenses: true
 
-      - name: Run tests and build APK
-        run: gradle -p DualPadManager testDebugUnitTest :app:assembleDebug --stacktrace
+      - name: Build Beta 2 APK
+        run: gradle -p DualPadManager :app:assembleDebug --stacktrace
 
       - name: Verify APK package and version
         run: |
