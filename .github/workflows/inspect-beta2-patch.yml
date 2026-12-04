@@ -1,0 +1,31 @@
+name: Inspect DualPad beta2 patch bundle
+
+on:
+  push:
+    branches: [ dualpad-profiles-v0.1 ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode and inspect beta2 patch bundle
+        run: |
+          test -s patches/beta2/patch.tar.gz.b64
+          mkdir -p /tmp/beta2-patch
+          base64 --decode patches/beta2/patch.tar.gz.b64 > /tmp/beta2-patch/patch.tar.gz
+          tar -tzvf /tmp/beta2-patch/patch.tar.gz | tee /tmp/beta2-patch/file-list.txt
+          tar -xzf /tmp/beta2-patch/patch.tar.gz -C /tmp/beta2-patch
+          find /tmp/beta2-patch -maxdepth 5 -type f -printf '%P %s bytes\n' | sort
+          cd /tmp/beta2-patch
+          zip -qr /tmp/beta2-patch-inspection.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualPad-beta2-patch-inspection
+          path: /tmp/beta2-patch-inspection.zip
+          if-no-files-found: error
+          retention-days: 7
